@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# screenctl 极速客户端：常驻服务在线时直接 curl 调用（~10ms/命令），
+# 无常驻服务时自动回退到 python3 -m screenctl.cli。
+# 用法与 screenctl.cli 基本一致，例如：
+#   sc see
+#   sc click 500 300
+#   sc longpress 500 300 --seconds 1.2
+#   sc drag 300 300 900 600 --duration 0.3 --hold-before 0.2
+#   sc click-text "确定"
+set -u
+ORIG=("$@")
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PORT_FILE="$DIR/screenctl/logs/server.port"
+TOKEN="${SCREENCTL_TOKEN:-local-dev-token}"
+PORT=""
+[ -f "$PORT_FILE" ] && read -r PORT < "$PORT_FILE" 2>/dev/null || true
+if [ -z "$PORT" ] || ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+  exec python3 "$DIR/screenctl/main.py" "${ORIG[@]}"
+fi
+
+P=()
+declare -A OPT=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --json|--local) ;;
+    --*) k="${1#--}"; if [ $# -ge 2 ]; then OPT["$k"]="$2"; shift 2; else OPT["$k"]="1"; shift; fi ;;
+    *) P+=("$1"); shift ;;
+  esac
+done
+[ ${#P[@]} -eq 0 ] && { echo '{"ok":false,"error":"缺少命令"}'; exit 1; }
+OP="${P[0]}"
+
+# j <key> <n|s|b> <value> ...；s 类型传 __NULL__ 表示 JSON null
+j() {
+  local args=() expr='{}' k t v
+  while [ $# -ge 3 ]; do
+    k="$1"; t="$2"; v="$3"; shift 3
+    args+=(--arg "k_$k" "$k")
+    if [ "$t" = s ] && [ "$v" != "__NULL__" ]; then
+      args+=(--arg "v_$k" "$v")
+    elif [ "$v" = "__NULL__" ] || [ "$v" = "null" ]; then
+      args+=(--argjson "v_$k" "null")
+    else
+      args+=(--argjson "v_$k" "$v")
+    fi
+    expr+=" + {(\$k_$k): \$v_$k}"
+  done
+  jq -nc "${args[@]}" "$expr"
+}
+# 可选字符串：空 -> __NULL__
+S() { if [ -z "${1:-}" ]; then echo "__NULL__"; else echo "$1"; fi; }
+# 修饰键字符串 -> JSON 数组
+K() { jq -nc --arg k "${1:-}" '$k | split("+") | map(select(length>0))'; }
+
+case "$OP" in
+  see|describe|grid-info|windows|close-all|history|live-status|live-frame|live-changed|live-ocr)
+    declare -A MAP=([see]=see [describe]=describe [grid-info]=grid_info [windows]=windows \
+      [close-all]=close_windows [history]=history [live-status]=live_status \
+      [live-frame]=live_frame [live-changed]=live_changed [live-ocr]=live_ocr)
+    BODY=$(j op s "${MAP[$OP]}")
+    ;;
+  serve|live-daemon|grid|grid-region|daemon-status|live-start|live-stop|live-cell|live-cells|live-watch|achieve|command)
+    exec python3 "$DIR/screenctl/main.py" "${ORIG[@]}"
+    ;;
+  click)
+    BODY=$(j op s click x n "${P[1]:-null}" y n "${P[2]:-null}" \
+      button s "${OPT[button]:-left}" text s "$(S "${OPT[text]:-}")" \
+      cell s "$(S "${OPT[cell]:-}")" nx n "${OPT[nx]:-null}" ny n "${OPT[ny]:-null}")
+    ;;
+  click-text)
+    BODY=$(j op s click_text text s "${P[1]:-}")
+    ;;
+  click-cell)
+    BODY=$(j op s click_cell cell s "${P[1]:-}")
+    ;;
+  double-click|right-click)
+    BODY=$(j op s "${OP//-/\_}" x n "${P[1]:-null}" y n "${P[2]:-null}" \
+      text s "$(S "${OPT[text]:-}")" cell s "$(S "${OPT[cell]:-}")")
+    ;;
+  longpress)
+    BODY=$(j op s long_press x n "${P[1]:-null}" y n "${P[2]:-null}" \
+      seconds n "${OPT[seconds]:-1.0}" button s "${OPT[button]:-left}" \
+      text s "$(S "${OPT[text]:-}")" cell s "$(S "${OPT[cell]:-}")" \
+      hold_keys b "$(K "${OPT[hold-keys]:-}")")
+    ;;
+  drag)
+    BODY=$(j op s drag x1 n "${P[1]:-null}" y1 n "${P[2]:-null}" \
+      x2 n "${P[3]:-null}" y2 n "${P[4]:-null}" \
+      duration n "${OPT[duration]:-null}" button s "${OPT[button]:-left}" \
+      hold_before n "${OPT[hold-before]:-0}" hold_after n "${OPT[hold-after]:-0}" \
+      text1 s "$(S "${OPT[text1]:-}")" text2 s "$(S "${OPT[text2]:-}")" \
+      cell1 s "$(S "${OPT[cell1]:-}")" cell2 s "$(S "${OPT[cell2]:-}")" \
+      path b "${OPT[path]:-null}" hold_keys b "$(K "${OPT[hold-keys]:-}")")
+    ;;
+  swipe)
+    BODY=$(j op s swipe x1 n "${P[1]}" y1 n "${P[2]}" x2 n "${P[3]}" y2 n "${P[4]}" \
+      duration n "${OPT[duration]:-null}")
+    ;;
+  scroll)
+    BODY=$(j op s scroll amount n "${P[1]}" x n "${P[2]:-null}" y n "${P[3]:-null}" \
+      horizontal b "${OPT[horizontal]:-false}")
+    ;;
+  hotkey)
+    BODY=$(j op s hotkey keys b "$(K "${P[1]}")")
+    ;;
+  key)
+    BODY=$(j op s key key s "${P[1]}")
+    ;;
+  type|paste)
+    BODY=$(j op s "$OP" text s "${P[1]:-}")
+    ;;
+  *)
+    echo '{"ok":false,"error":"未知命令: '"$OP"'"}'; exit 1 ;;
+esac
+
+curl -s --max-time 90 -X POST \
+  -H "X-ScreenCtl-Token: $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Host: 127.0.0.1' \
+  --data-binary "$BODY" \
+  "http://127.0.0.1:$PORT/command"
+echo
